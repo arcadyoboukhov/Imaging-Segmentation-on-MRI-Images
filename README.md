@@ -1,75 +1,86 @@
-# Imaging segmentation on MRI and CT scans
+# 3D MRI and CT segmentation
 
-This project explores 3D medical image segmentation across the ten tasks in the Medical Segmentation Decathlon. It reads NIfTI scans, samples small 3D patches, and trains one U-Net backbone with a separate prediction head for each task. The scans include MRI and CT; the brain tumour task uses four MRI sequences.
+A shared 3D U-Net for the ten [Medical Segmentation Decathlon](http://medicaldecathlon.com/) tasks, with a separate output head for each task. The model has 3.21 million trainable parameters. The project includes NIfTI preprocessing, resumable training, whole-scan evaluation, and an inference command that writes masks in the source scan’s geometry.
 
-## What the model does
+## Results
 
-The model predicts a label for every voxel in a patch. Shared layers learn features across tasks, while each task's output head predicts its own anatomy or tumour classes. MRI patches are clipped and standardized using nonzero voxels. CT patches are clipped to a fixed intensity range. Training samples foreground patches more often so small structures appear regularly.
+The clearest gain was on Hippocampus. A 15-epoch task-specific run reached **0.862 Dice** on the same 39 held-out whole scans where the original shared checkpoint scored **0.761**.
 
-## Recorded results
+| Whole-scan comparison | Earlier checkpoint | Newer checkpoint |
+| --- | ---: | ---: |
+| Hippocampus, 39 scans | 0.761 | **0.862** |
+| BRATS, 3 scans | 0.109 | **0.349** |
+| One matched scan per task, mean across 10 tasks | 0.132 | **0.435** |
 
-An existing local training run completed 50 epochs on an NVIDIA GeForce RTX 5060 Laptop GPU. It used 400 training patches and 80 validation patches per epoch, with 64 × 64 × 32 voxel patches. The model had 1,406,539 parameters.
+The Hippocampus result comes from the task-specific run. The other two rows use the standardized shared model at epoch 85. Its best mean Dice was **0.404** on a fixed 30-scan validation set, with **0.871** on Hippocampus and **0.863** on LeftAtrium. Each task had three scans in that set. Lung Dice was **0.005**, and tumour segmentation was the weakest part of the shared model. Training was paused at epoch 87, and the 149-case reserved test was still pending.
 
-| Measure | Recorded value |
-| --- | ---: |
-| Best mean foreground Dice on validation patches | **0.5093** (epoch 46) |
-| Final mean foreground Dice on validation patches | 0.5069 (epoch 50) |
-| Final training loss | 0.4958 |
-| Final validation loss | 0.5615 |
+The original run reported 0.509 Dice on sampled patches. The table uses complete scans and matches cases within each comparison. Checkpoints and dataset archives are kept locally.
 
-Dice measures overlap between a prediction and its reference mask: 1 is perfect overlap and 0 is none. Here it is calculated per foreground class on sampled validation patches, then averaged across tasks. These figures are an experiment log, not a full-volume test-set benchmark. Validation is based on a seeded 15% case split within each task; results may differ with another split or run.
+## Getting started
 
-The local dataset catalog found **1,741 labeled training volumes** across the ten tasks. The data and trained weights are not distributed in this repository.
-
-## Files
-
-- `mri_pipeline.py`: dataset discovery, preprocessing, patch sampling, shared 3D U-Net, training, and evaluation functions.
-- `visualize_mri.py`: a viewer for axial, coronal, and sagittal slices with segmentation overlays.
-
-## Get started
-
-Use Python 3.10 or newer. Install NumPy, Matplotlib, and a PyTorch build appropriate for your machine. CUDA is required by the training configuration shown below.
+Install Python 3.10 or later, a PyTorch build for your machine, and the remaining dependencies.
 
 ```bash
-python -m pip install numpy matplotlib torch
+python -m pip install torch numpy scipy nibabel matplotlib
 ```
 
-Download the [Medical Segmentation Decathlon](http://medicaldecathlon.com/) tasks and extract them under `DATA/`, leaving each task's `dataset.json`, images, and labels together. The pipeline discovers task metadata recursively beneath that directory.
-
-To inspect the available datasets and view a labeled case:
+Place the Decathlon `Task*.tar` archives or extracted task directories under `DATA/`. Use `--data-root` to point to a different location. The slice viewer requires extracted scans.
 
 ```bash
+python train_foundation.py train --run-dir outputs/standardized
 python visualize_mri.py --list
-python visualize_mri.py --dataset BRATS --case 0
 ```
 
-To train from a Python session in the repository root:
+The training run aligns images and masks using their NIfTI affines and uses the median training spacing for each task. MRI intensities are standardized per scan, and CT intensity statistics are fitted on training cases. At inference, predictions from overlapping patches are combined and mapped back to the original voxel grid.
 
-```python
-import torch
-from mri_pipeline import (
-    FoundationConfig, FoundationUNet3D, MultiTaskDiceCrossEntropyLoss,
-    discover_tasks, make_device, make_loaders, mean_foreground_dice,
-    evaluate_multitask, seed_everything, train_one_epoch,
-)
+To reproduce the focused Hippocampus run:
 
-config = FoundationConfig()
-seed_everything(config.seed)
-tasks = discover_tasks(config.data_root)
-train_loader, val_loader, _, _ = make_loaders(config, tasks)
-device = make_device(config.require_gpu)
-model = FoundationUNet3D(4, [t.num_classes for t in tasks],
-                         config.base_channels, config.task_embedding_channels).to(device)
-loss_fn = MultiTaskDiceCrossEntropyLoss([t.num_classes for t in tasks])
-optimizer = torch.optim.AdamW(model.parameters(), lr=config.learning_rate,
-                              weight_decay=config.weight_decay)
-
-for epoch in range(config.epochs):
-    train_loader.dataset.set_epoch(epoch)
-    val_loader.dataset.set_epoch(epoch)
-    train_loss = train_one_epoch(model, train_loader, optimizer, loss_fn, device)
-    val_loss, scores = evaluate_multitask(model, val_loader, loss_fn, device, tasks)
-    print(epoch + 1, train_loss, val_loss, mean_foreground_dice(scores))
+```bash
+python train_foundation.py train --tasks Hippocampus --run-dir outputs/hippocampus --epochs 15 --patches 128 --patch-size 48 64 48 --base-channels 16 --batch-size 2 --accumulation 1 --validate-every 5
 ```
 
-This example prints metrics but does not save a checkpoint. See `save_foundation_checkpoint` in `mri_pipeline.py` if you want to retain trained weights.
+The ten-task experiment used 1,331 training cases, 261 validation cases, and 149 reserved test cases. Its checkpoint selection used three fixed validation scans per task. Resume with the original arguments and `--resume`. The trainer saves optimizer state and completed validation cases so an interrupted run can pick up where it left off.
+
+```bash
+python train_foundation.py train --run-dir outputs/ten-task-training --cache-dir outputs/ten-task-volume-cache --cache-gib 80 --epochs 100 --patches 600 --patches-per-case 4 --test-fraction 0.10 --val-cases 3 --validate-every 5 --checkpoint-every 10
+python train_foundation.py evaluate outputs/ten-task-training/best.pt --output outputs/full-validation.json
+```
+
+On Windows with Anaconda, set `$env:MKL_THREADING_LAYER = "SEQUENTIAL"` in PowerShell if Intel OpenMP reports a duplicate runtime. Training uses CUDA by default. Add `--cpu` for small checks.
+
+## Run inference
+
+```bash
+python segment_volume.py export outputs/ten-task-training/best.pt outputs/segmentation-model.pt
+python segment_volume.py predict outputs/segmentation-model.pt --task BRATS --image brain.nii.gz --output brain-mask.nii.gz
+```
+
+Supply a 3D NIfTI for single-channel tasks or a channel-last 4D NIfTI in the task’s modality order. The export bundles weights, task definitions, and preprocessing settings. The predictor reports the package checksum and voxel counts.
+
+## Lung experiments
+
+The nnU-Net benchmark uses a fixed split of 49 training scans and nine validation scans. Validation scans stay outside nnU-Net’s fingerprinting and preprocessing inputs. The reference uses [nnU-Net v2.6.4](https://github.com/MIC-DKFZ/nnUNet/releases/tag/v2.6.4). The [original Decathlon paper](https://arxiv.org/html/1809.10486#S3) reports 0.692 Lung Dice for the completed entry on the official test set.
+
+After one 250-batch epoch, the low-resolution run predicted background on all nine validation scans. Giving tumour voxels 20% of the cross-entropy contribution raised mean Dice from **0.0000 to 0.0062** in a second single run, with false positives still dominating. The benchmark also supports a coarse-to-fine comparison that measures end-to-end inference time and native-grid Dice for both resolutions and the combined model.
+
+```powershell
+python -m venv --system-site-packages outputs/reference/nnunet-env
+& .\outputs\reference\nnunet-env\Scripts\python.exe -m pip install nnunetv2==2.6.4
+python nnunet_benchmark.py prepare --task Lung
+$bench = (Resolve-Path outputs/nnunet-benchmark).Path
+$env:nnUNet_raw = Join-Path $bench "raw"
+$env:nnUNet_preprocessed = Join-Path $bench "preprocessed"
+$env:nnUNet_results = Join-Path $bench "results"
+& .\outputs\reference\nnunet-env\Scripts\nnUNetv2_plan_and_preprocess.exe -d 6 --verify_dataset_integrity -npfp 2 -gpu_memory_target 5 -c 3d_fullres 3d_lowres -np 2 1
+& .\outputs\reference\nnunet-env\Scripts\python.exe nnunet_benchmark.py first-epoch --foreground-share 0.20 --seed 42
+```
+
+The split exporter reads the saved ten-task training manifest. Use `--manifest` to point it at another saved run. See `nnunet_benchmark.py --help` for the full-resolution, low-resolution, and refinement commands.
+
+## Tests
+
+```bash
+python -m unittest discover -s tests -v
+```
+
+The tests cover interrupted training, validation recovery, NIfTI geometry, and cropped inference.
