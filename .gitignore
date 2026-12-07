@@ -1,0 +1,13 @@
+DATA/
+outputs/
+output/
+notebooks/
+tools/
+.ppt-build/
+.codex-finalizer/
+__pycache__/
+*.py[cod]
+*.pt
+*.nii
+*.nii.gz
+.ipynb_checkpoints/
