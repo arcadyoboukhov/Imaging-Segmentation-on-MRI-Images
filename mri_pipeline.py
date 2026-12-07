@@ -36,6 +36,7 @@ class TaskSpec:
     dataset_json: Path
     modalities: dict[int, str]
     labels: dict[int, str]
+    archive: Path | None = None
 
     @property
     def num_channels(self) -> int:
@@ -56,6 +57,7 @@ class Case:
     label: Path | None
     case_id: str
     task_id: int = 0
+    archive: Path | None = None
 
 
 @dataclass
@@ -98,7 +100,12 @@ def seed_everything(seed: int) -> None:
         torch.backends.cudnn.benchmark = True
 
 
-def read_metadata(dataset_json: str | Path) -> dict:
+def read_metadata(dataset_json: str | Path, archive: Path | None = None) -> dict:
+    if archive is not None:
+        from mri_data import open_archive_member
+
+        with open_archive_member(archive, Path(dataset_json).as_posix()) as stream:
+            return json.loads(stream.read().decode("utf-8-sig"))
     path = Path(dataset_json).expanduser().resolve()
     with path.open("r", encoding="utf-8-sig") as stream:
         return json.load(stream)
@@ -114,16 +121,32 @@ def modality_names(metadata: dict) -> dict[int, str]:
 
 def discover_tasks(data_root: str | Path = DEFAULT_DATA_ROOT) -> list[TaskSpec]:
     root = Path(data_root).expanduser().resolve()
-    paths = sorted(root.rglob("dataset.json"))
-    if not paths:
-        raise FileNotFoundError(f"No dataset.json files found below {root}")
+    sources = [(path, None) for path in sorted(root.rglob("dataset.json"))]
+    names = {read_metadata(path).get("name", path.parent.name) for path, _ in sources}
+    archives = sorted(root.glob("Task*.tar"))
+    if archives:
+        from mri_data import archive_index
+
+        for archive in archives:
+            paths = [Path(name) for name in archive_index(archive) if Path(name).name == "dataset.json"]
+            if len(paths) != 1:
+                raise ValueError(f"Expected one dataset.json in {archive}")
+            path = paths[0]
+            name = read_metadata(path, archive).get("name", path.parent.name)
+            if name not in names:
+                sources.append((path, archive))
+                names.add(name)
+    if not sources:
+        raise FileNotFoundError(f"No datasets or Decathlon .tar archives found below {root}")
     tasks = []
-    for task_id, path in enumerate(paths):
-        metadata = read_metadata(path)
+    for task_id, (path, archive) in enumerate(sorted(sources, key=lambda item: item[0].parent.name)):
+        metadata = read_metadata(path, archive)
         labels, modalities = class_names(metadata), modality_names(metadata)
         if not labels or set(labels) != set(range(max(labels) + 1)):
             raise ValueError(f"{path} must use contiguous labels beginning at 0")
-        tasks.append(TaskSpec(task_id, str(metadata.get("name", path.parent.name)), path, modalities, labels))
+        if not modalities or set(modalities) != set(range(len(modalities))):
+            raise ValueError(f"{path} must use contiguous modality indices beginning at 0")
+        tasks.append(TaskSpec(task_id, str(metadata.get("name", path.parent.name)), path, modalities, labels, archive))
     return tasks
 
 
@@ -131,21 +154,22 @@ def _resolve_decathlon_path(root: Path, relative_path: str) -> Path:
     return root.joinpath(*relative_path.removeprefix("./").split("/"))
 
 
-def load_cases(dataset_json: str | Path, split: str = "training", task_id: int = 0) -> list[Case]:
-    path = Path(dataset_json).expanduser().resolve()
+def load_cases(dataset_json: str | Path, split: str = "training", task_id: int = 0,
+               archive: Path | None = None) -> list[Case]:
+    path = Path(dataset_json) if archive else Path(dataset_json).expanduser().resolve()
     cases = []
-    for entry in read_metadata(path).get(split, []):
+    for entry in read_metadata(path, archive).get(split, []):
         if isinstance(entry, dict):
             image = _resolve_decathlon_path(path.parent, entry["image"])
             label = _resolve_decathlon_path(path.parent, entry["label"]) if entry.get("label") else None
         else:
             image, label = _resolve_decathlon_path(path.parent, str(entry)), None
-        cases.append(Case(image, label, image.name.replace(".nii.gz", ""), task_id))
+        cases.append(Case(image, label, image.name.replace(".nii.gz", ""), task_id, archive))
     return cases
 
 
 def load_all_cases(tasks: Sequence[TaskSpec], split: str = "training") -> dict[int, list[Case]]:
-    return {task.task_id: load_cases(task.dataset_json, split, task.task_id) for task in tasks}
+    return {task.task_id: load_cases(task.dataset_json, split, task.task_id, task.archive) for task in tasks}
 
 
 def split_cases(cases: Sequence[Case], validation_fraction: float = 0.15, seed: int = 42):
@@ -177,9 +201,18 @@ def validate_files(tasks: Sequence[TaskSpec], cases_by_task: dict[int, list[Case
         if not cases:
             errors.append(f"{task.name}: no training cases")
         for case in cases:
-            if not case.image.is_file():
+            if case.archive:
+                from mri_data import archive_index
+
+                members = archive_index(case.archive)
+                image_exists = case.image.as_posix() in members
+                label_exists = case.label is not None and case.label.as_posix() in members
+            else:
+                image_exists = case.image.is_file()
+                label_exists = case.label is not None and case.label.is_file()
+            if not image_exists:
                 errors.append(f"missing image: {case.image}")
-            if case.label is None or not case.label.is_file():
+            if not label_exists:
                 errors.append(f"missing label: {case.label}")
     return errors
 
@@ -200,6 +233,18 @@ def _cached_raw_case(image_path: str, label_path: str) -> tuple[np.ndarray, np.n
 
 
 def load_case(case: Case) -> tuple[np.ndarray, np.ndarray | None]:
+    if case.archive:
+        from mri_data import open_nifti
+
+        with open_nifti(case.image, case.archive) as volume:
+            image = volume.get_fdata(dtype=np.float32, caching="unchanged")
+        if case.label is None:
+            return (image[..., None] if image.ndim == 3 else image), None
+        with open_nifti(case.label, case.archive) as volume:
+            label = np.asanyarray(volume.dataobj)
+        if label.ndim == 4 and label.shape[-1] == 1:
+            label = label[..., 0]
+        return (image[..., None] if image.ndim == 3 else image), label
     if case.label is None:
         image = np.asarray(load_nifti(case.image).data)
         return (image[..., None] if image.ndim == 3 else image), None
@@ -261,11 +306,20 @@ def _foreground_center(label: np.ndarray, rng: np.random.Generator):
 
 
 def sample_patch(image, label, patch_size, rng, foreground_probability=0.75,
-                 augment=True, task: TaskSpec | None = None, max_channels: int | None = None):
+                 augment=True, task: TaskSpec | None = None, max_channels: int | None = None,
+                 foreground_points=None):
+    native_shape = np.asarray(label.shape)
     image, label = _pad_to_patch(image, label, patch_size)
     shape, patch = np.asarray(label.shape), np.asarray(patch_size)
     max_start = shape - patch
-    center = _foreground_center(label, rng) if rng.random() < foreground_probability else None
+    center = None
+    if rng.random() < foreground_probability:
+        if foreground_points is None:
+            center = _foreground_center(label, rng)
+        elif foreground_points:
+            points = foreground_points[rng.integers(len(foreground_points))]
+            voxel = np.unravel_index(points[rng.integers(len(points))], native_shape)
+            center = np.asarray(voxel) + (shape - native_shape) // 2
     if center is None:
         start = np.asarray([rng.integers(0, value + 1) for value in max_start])
     else:
@@ -283,8 +337,8 @@ def sample_patch(image, label, patch_size, rng, foreground_probability=0.75,
             if rng.random() < 0.5:
                 image_patch, label_patch = np.flip(image_patch, axis), np.flip(label_patch, axis)
     return (
-        np.transpose(image_patch, (3, 2, 0, 1)).copy().astype(np.float32),
-        np.transpose(label_patch, (2, 0, 1)).copy().astype(np.int64),
+        np.transpose(image_patch, (3, 2, 0, 1)).astype(np.float32, order="C"),
+        np.transpose(label_patch, (2, 0, 1)).astype(np.int64, order="C"),
     )
 
 
@@ -350,7 +404,7 @@ class MRIPatchDataset(Dataset):
 
 
 class ConvBlock(nn.Module):
-    def __init__(self, in_channels: int, out_channels: int) -> None:
+    def __init__(self, in_channels: int, out_channels: int, residual=False) -> None:
         super().__init__()
         groups = min(8, out_channels)
         while out_channels % groups:
@@ -361,41 +415,62 @@ class ConvBlock(nn.Module):
             nn.Conv3d(out_channels, out_channels, 3, padding=1, bias=False),
             nn.GroupNorm(groups, out_channels), nn.LeakyReLU(0.01, inplace=True),
         )
-    def forward(self, x): return self.block(x)
+        self.skip = None
+        if residual:
+            self.skip = nn.Identity() if in_channels == out_channels else nn.Conv3d(in_channels, out_channels, 1, bias=False)
+
+    def forward(self, x):
+        output = self.block(x)
+        return output if self.skip is None else output + self.skip(x)
 
 
 class FoundationUNet3D(nn.Module):
-    def __init__(self, max_input_channels, class_counts, base_channels=16, task_embedding_channels=8):
+    def __init__(self, max_input_channels, class_counts, base_channels=16, task_embedding_channels=8,
+                 *, residual=False, deep_supervision=False):
         super().__init__()
+        self.max_input_channels = int(max_input_channels)
         self.class_counts = tuple(int(value) for value in class_counts)
         self.max_classes = max(self.class_counts)
         self.task_embedding = nn.Embedding(len(self.class_counts), task_embedding_channels)
         b = int(base_channels)
-        self.encoder1 = ConvBlock(max_input_channels + task_embedding_channels, b)
-        self.encoder2, self.encoder3 = ConvBlock(b, b * 2), ConvBlock(b * 2, b * 4)
-        self.pool, self.bottleneck = nn.MaxPool3d(2), ConvBlock(b * 4, b * 8)
-        self.up3, self.decoder3 = nn.ConvTranspose3d(b * 8, b * 4, 2, 2), ConvBlock(b * 8, b * 4)
-        self.up2, self.decoder2 = nn.ConvTranspose3d(b * 4, b * 2, 2, 2), ConvBlock(b * 4, b * 2)
-        self.up1, self.decoder1 = nn.ConvTranspose3d(b * 2, b, 2, 2), ConvBlock(b * 2, b)
+        self.encoder1 = ConvBlock(max_input_channels + task_embedding_channels, b, residual)
+        self.encoder2, self.encoder3 = ConvBlock(b, b * 2, residual), ConvBlock(b * 2, b * 4, residual)
+        self.pool, self.bottleneck = nn.MaxPool3d(2), ConvBlock(b * 4, b * 8, residual)
+        self.up3, self.decoder3 = nn.ConvTranspose3d(b * 8, b * 4, 2, 2), ConvBlock(b * 8, b * 4, residual)
+        self.up2, self.decoder2 = nn.ConvTranspose3d(b * 4, b * 2, 2, 2), ConvBlock(b * 4, b * 2, residual)
+        self.up1, self.decoder1 = nn.ConvTranspose3d(b * 2, b, 2, 2), ConvBlock(b * 2, b, residual)
         self.heads = nn.ModuleList([nn.Conv3d(b, count, 1) for count in self.class_counts])
+        self.auxiliary_heads = nn.ModuleList([
+            nn.ModuleList(nn.Conv3d(width, count, 1) for count in self.class_counts)
+            for width in (2 * b, 4 * b)
+        ]) if deep_supervision else None
+
+    def _head_logits(self, features, task_ids, heads):
+        outputs = []
+        same_task = len(set(task_ids)) == 1
+        for index, task_id in enumerate(task_ids[:1] if same_task else task_ids):
+            logits = heads[task_id](features if same_task else features[index:index + 1])
+            if logits.shape[1] < self.max_classes:
+                logits = F.pad(logits, (0, 0, 0, 0, 0, 0, 0, self.max_classes - logits.shape[1]), value=-1e4)
+            outputs.append(logits)
+        return torch.cat(outputs)
 
     def forward(self, image, task_ids):
         embedding = self.task_embedding(task_ids).to(image.dtype)
         embedding = embedding[:, :, None, None, None].expand(-1, -1, *image.shape[2:])
         e1 = self.encoder1(torch.cat((image, embedding), 1))
-        e2, e3 = self.encoder2(self.pool(e1)), None
+        e2 = self.encoder2(self.pool(e1))
         e3 = self.encoder3(self.pool(e2))
         center = self.bottleneck(self.pool(e3))
         d3 = self.decoder3(torch.cat((self.up3(center), e3), 1))
         d2 = self.decoder2(torch.cat((self.up2(d3), e2), 1))
         features = self.decoder1(torch.cat((self.up1(d2), e1), 1))
-        outputs = []
-        for index, task_id in enumerate(task_ids.tolist()):
-            logits = self.heads[task_id](features[index:index + 1])
-            if logits.shape[1] < self.max_classes:
-                logits = F.pad(logits, (0, 0, 0, 0, 0, 0, 0, self.max_classes - logits.shape[1]), value=-1e4)
-            outputs.append(logits)
-        return torch.cat(outputs)
+        ids = task_ids.tolist()
+        logits = self._head_logits(features, ids, self.heads)
+        if self.training and self.auxiliary_heads is not None:
+            return (logits, *(self._head_logits(features, ids, heads)
+                              for features, heads in zip((d2, d3), self.auxiliary_heads)))
+        return logits
 
 
 class UNet3D(FoundationUNet3D):
@@ -407,11 +482,15 @@ class UNet3D(FoundationUNet3D):
         return super().forward(image, task_ids)
 
 
-def _soft_dice(logits, target, num_classes):
+def _soft_dice(logits, target, num_classes, present_only=False):
     probabilities = torch.softmax(logits[:, :num_classes], 1)
     one_hot = F.one_hot(target, num_classes).permute(0, 4, 1, 2, 3).float()
     dims = (0, 2, 3, 4)
     scores = (2 * torch.sum(probabilities * one_hot, dim=dims) + 1e-5) / (torch.sum(probabilities + one_hot, dim=dims) + 1e-5)
+    if present_only and num_classes > 1:
+        present = one_hot.sum(dim=dims)[1:] > 0
+        # Cross-entropy handles negatives when the patch has no foreground.
+        return (scores[1:] * present).sum() / present.sum().clamp_min(1) + (~present.any()).float()
     return scores[1:].mean() if num_classes > 1 else scores.mean()
 
 
@@ -419,15 +498,30 @@ def soft_dice_loss(logits, target, num_classes): return 1 - _soft_dice(logits, t
 
 
 class MultiTaskDiceCrossEntropyLoss(nn.Module):
-    def __init__(self, class_counts, dice_weight=0.6):
+    def __init__(self, class_counts, dice_weight=0.6, *, present_only=False):
         super().__init__()
         self.class_counts, self.dice_weight = tuple(class_counts), float(dice_weight)
+        self.present_only = present_only
+
     def forward(self, logits, target, task_ids):
+        ids = task_ids.tolist()
+        if isinstance(logits, tuple):
+            losses = [self._loss(logits[0], target, ids)]
+            for auxiliary in logits[1:]:
+                resized = F.interpolate(target[:, None].float(), size=auxiliary.shape[2:],
+                                        mode="nearest-exact")[:, 0].long()
+                losses.append(self._loss(auxiliary, resized, ids))
+            weights = [1, 0.5, 0.25]
+            return sum(weight * loss for weight, loss in zip(weights, losses)) / sum(weights)
+        return self._loss(logits, target, ids)
+
+    def _loss(self, logits, target, task_ids):
         losses = []
-        for index, task_id in enumerate(task_ids.tolist()):
+        for index, task_id in enumerate(task_ids):
             count = self.class_counts[task_id]
             sample_logits, sample_target = logits[index:index + 1, :count], target[index:index + 1]
-            losses.append((1 - self.dice_weight) * F.cross_entropy(sample_logits, sample_target) + self.dice_weight * (1 - _soft_dice(sample_logits, sample_target, count)))
+            dice = _soft_dice(sample_logits, sample_target, count, self.present_only)
+            losses.append((1 - self.dice_weight) * F.cross_entropy(sample_logits, sample_target) + self.dice_weight * (1 - dice))
         return torch.stack(losses).mean()
 
 
@@ -465,11 +559,12 @@ def make_loaders(config: FoundationConfig, tasks):
     validation_dataset = MultiTaskPatchDataset(tasks, validation_cases, config.patch_size,
         config.validation_patches, config.foreground_probability, False, config.seed + 100_000, 1)
     options = dict(batch_size=config.batch_size, num_workers=config.num_workers,
-        pin_memory=torch.cuda.is_available(), persistent_workers=config.num_workers > 0)
+        pin_memory=torch.cuda.is_available())
     return DataLoader(train_dataset, shuffle=False, **options), DataLoader(validation_dataset, shuffle=False, **options), train_cases, validation_cases
 
 
-def train_one_epoch(model, loader: Iterable, optimizer, criterion, device, scaler=None, accumulation_steps=1):
+def train_one_epoch(model, loader: Iterable, optimizer, criterion, device, scaler=None,
+                    accumulation_steps=1, *, on_step=None):
     model.train(); optimizer.zero_grad(set_to_none=True)
     total, batches, accumulation_steps = 0.0, 0, max(1, int(accumulation_steps))
     for batch_index, batch in enumerate(loader):
@@ -481,7 +576,11 @@ def train_one_epoch(model, loader: Iterable, optimizer, criterion, device, scale
             logits = model(images, task_ids)
             try: loss = criterion(logits, labels, task_ids)
             except TypeError: loss = criterion(logits, labels)
-            scaled_loss = loss / accumulation_steps
+            group_start = batch_index // accumulation_steps * accumulation_steps
+            scaled_loss = loss / min(accumulation_steps, len(loader) - group_start)
+        value = float(loss.detach().cpu())
+        if not math.isfinite(value):
+            raise FloatingPointError(f"Non-finite training loss at batch {batch_index + 1}")
         if scaler is not None and device.type == "cuda": scaler.scale(scaled_loss).backward()
         else: scaled_loss.backward()
         should_step = (batch_index + 1) % accumulation_steps == 0 or batch_index + 1 == len(loader)
@@ -492,7 +591,9 @@ def train_one_epoch(model, loader: Iterable, optimizer, criterion, device, scale
             else:
                 torch.nn.utils.clip_grad_norm_(model.parameters(), 12.0); optimizer.step()
             optimizer.zero_grad(set_to_none=True)
-        total, batches = total + float(loss.detach().cpu()), batches + 1
+        total, batches = total + value, batches + 1
+        if should_step and on_step is not None:
+            on_step(batches, total)
     return total / max(1, batches)
 
 
